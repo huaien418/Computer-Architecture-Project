@@ -37,13 +37,16 @@ static float rvv_dot8(
 {
 #if defined(__riscv) && defined(__riscv_v)
     float result = 0.0f;
+    size_t remaining = BLOCK_SIZE;
 
     __asm__ volatile(
-        /* Eight 32-bit floating-point elements. */
-        "li t0, 8\n\t"
-        "vsetvli zero, t0, e32, m1, ta, ma\n\t"
+        /* Initialize scalar reduction seed and strip-mine across VLEN. */
+        "vsetvli t0, %[remaining], e32, m1, ta, ma\n\t"
+        "vmv.v.i v5, 0\n\t"
+        "1:\n\t"
+        "vsetvli t0, %[remaining], e32, m1, ta, ma\n\t"
 
-        /* Load eight input values and eight weights. */
+        /* Load up to vl input values and weights. */
         "vle32.v v1, (%[values])\n\t"
         "vle32.v v2, (%[weights])\n\t"
 
@@ -51,22 +54,27 @@ static float rvv_dot8(
         "vfmul.vf v3, v2, %[scale]\n\t"
         "vfmul.vv v4, v3, v1\n\t"
 
-        /* Use a zero vector as the reduction seed. */
-        "vmv.v.i v0, 0\n\t"
+        /* Accumulate lanes into scalar lane 0 of v5. */
+        "vfredusum.vs v5, v4, v5\n\t"
 
-        /* Reduce eight lanes into one scalar result. */
-        "vfredusum.vs v5, v4, v0\n\t"
+        /* Advance pointers and remaining element count. */
+        "slli t1, t0, 2\n\t"
+        "add %[values], %[values], t1\n\t"
+        "add %[weights], %[weights], t1\n\t"
+        "sub %[remaining], %[remaining], t0\n\t"
+        "bnez %[remaining], 1b\n\t"
 
-        /* Store lane 0 into the C variable result. */
-        "vfmv.f.s ft0, v5\n\t"
-        "fsw ft0, (%[result])\n\t"
+        /* Extract lane 0 into the C variable result. */
+        "vfmv.f.s %[result], v5\n\t"
 
-        :
-        : [values] "r"(values),
-          [weights] "r"(weights),
-          [scale] "f"(scale),
-          [result] "r"(&result)
-        : "t0", "ft0", "memory"
+        : [values] "+r"(values),
+          [weights] "+r"(weights),
+          [remaining] "+r"(remaining),
+          [result] "=f"(result)
+        : [scale] "f"(scale)
+        : "t0", "t1",
+          "v1", "v2", "v3", "v4", "v5",
+          "vl", "vtype", "memory"
     );
 
     return result;
